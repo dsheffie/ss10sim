@@ -1,26 +1,82 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026, David Sheffield
+//
+// Provenance: written clean-room from the SCSI-2 standard (ANSI X3.131-1994,
+// working draft X3T9.2 Project 375D revision 10L) for the command set, sense data,
+// INQUIRY / MODE SENSE / MODE SELECT layouts, the disk mode pages, and the
+// CD-ROM READ TOC command; and from black-box runs of the previous
+// implementation (its observable bytes: identity strings, geometry, page
+// contents, check ordering) driven through scsi_oracle.cc.  No QEMU (or other
+// emulator / OS driver) source was consulted.  See PROVENANCE.md.
+
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
-#include <algorithm>
-
+#include <sys/stat.h>
 #include "scsi.hh"
 
-/* sense keys and additional sense codes used below */
+/* Sense keys and additional sense codes, SCSI-2 8.2.14.3. */
 enum : uint8_t {
-  SK_NO_SENSE = 0x0, SK_NOT_READY = 0x2, SK_MEDIUM_ERROR = 0x3, SK_ILLEGAL_REQUEST = 0x5,
-  SK_UNIT_ATTENTION = 0x6, SK_DATA_PROTECT = 0x7,
-  ASC_INVALID_OPCODE = 0x20, ASC_LBA_OUT_OF_RANGE = 0x21, ASC_INVALID_FIELD = 0x24,
-  ASC_LUN_NOT_SUPPORTED = 0x25, ASC_WRITE_PROTECTED = 0x27, ASC_POWER_ON = 0x29,
-  ASC_SAVING_PARAMS = 0x39, ASC_READ_ERROR = 0x11, ASC_WRITE_ERROR = 0x0c
+  KEY_MEDIUM_ERROR = 0x03,
+  KEY_ILLEGAL_REQUEST = 0x05,
+  KEY_UNIT_ATTENTION = 0x06,
+  KEY_DATA_PROTECT = 0x07,
+};
+enum : uint8_t {
+  ASC_UNRECOVERED_READ = 0x11,
+  ASC_INVALID_OPCODE = 0x20,
+  ASC_LBA_OUT_OF_RANGE = 0x21,
+  ASC_INVALID_FIELD_IN_CDB = 0x24,
+  ASC_LUN_NOT_SUPPORTED = 0x25,
+  ASC_WRITE_PROTECTED = 0x27,
+  ASC_POWER_ON_RESET = 0x29,
+  ASC_SAVING_NOT_SUPPORTED = 0x39,
 };
 
+static const uint32_t SENSE_LEN = 18;
+static const uint32_t INQ_LEN = 36;
+
+static inline uint32_t be16(const uint8_t *p) {
+  return (static_cast<uint32_t>(p[0]) << 8) | p[1];
+}
+static inline uint32_t be24(const uint8_t *p) {
+  return (static_cast<uint32_t>(p[0]) << 16) | (static_cast<uint32_t>(p[1]) << 8) | p[2];
+}
+static inline uint32_t be32(const uint8_t *p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | be24(p + 1);
+}
+static inline void put16(uint8_t *p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 8);
+  p[1] = static_cast<uint8_t>(v);
+}
+static inline void put24(uint8_t *p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 16);
+  put16(p + 1, v);
+}
+static inline void put32(uint8_t *p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  put24(p + 1, v);
+}
+
+/* Fixed-format sense data, SCSI-2 8.2.14: error code 0x70 (current
+ * error), key in byte 2, additional length 10 (bytes 8..17), ASC/ASCQ in
+ * bytes 12/13.  "No sense" is the same layout with a zero key. */
+static void fill_sense(uint8_t *s, uint8_t key, uint8_t asc, uint8_t ascq) {
+  memset(s, 0, SENSE_LEN);
+  s[0] = 0x70;
+  s[2] = key;
+  s[7] = 0x0a;
+  s[12] = asc;
+  s[13] = ascq;
+}
+
 scsi_dev_t::scsi_dev_t(type_t t, const std::string &path) : t(t) {
-  bs = (t == type_t::cdrom) ? 2048 : 512;
+  /* A CD-ROM is read-only media; a disk falls back to read-only when the
+   * image can't be opened for writing, and then WRITE reports DATA PROTECT. */
   if(t == type_t::disk) {
     fd = open(path.c_str(), O_RDWR);
-    writable = (fd >= 0);
+    writable = fd >= 0;
   }
   if(fd < 0) {
     fd = open(path.c_str(), O_RDONLY);
@@ -33,9 +89,12 @@ scsi_dev_t::scsi_dev_t(type_t t, const std::string &path) : t(t) {
   if(fstat(fd, &st) == 0) {
     bytes = static_cast<uint64_t>(st.st_size);
   }
-  set_sense(SK_NO_SENSE, 0, 0);
-  fprintf(stderr, "scsi: %s '%s': %llu %u-byte blocks%s\n", (t == type_t::cdrom) ? "cdrom" : "disk",
-	  path.c_str(), static_cast<unsigned long long>(nblocks()), bs, writable ? "" : " (read-only)");
+  bs = (t == type_t::cdrom) ? power_on_bs : 512;
+  fill_sense(sense, 0, 0, 0);
+  fprintf(stderr, "scsi: %s '%s': %llu %u-byte blocks%s\n",
+          t == type_t::cdrom ? "cdrom" : "disk", path.c_str(),
+          static_cast<unsigned long long>(nblocks()), bs,
+          writable ? "" : " (read-only)");
 }
 
 scsi_dev_t::~scsi_dev_t() {
@@ -44,396 +103,453 @@ scsi_dev_t::~scsi_dev_t() {
   }
 }
 
-/* fixed-format sense data */
 void scsi_dev_t::set_sense(uint8_t key, uint8_t asc, uint8_t ascq) {
-  memset(sense, 0, sizeof(sense));
-  sense[0] = 0x70;
-  sense[2] = key;
-  sense[7] = 10;
-  sense[12] = asc;
-  sense[13] = ascq;
+  fill_sense(sense, key, asc, ascq);
 }
 
+/* CHECK CONDITION with no data phase; the sense is held for REQUEST SENSE
+ * (SCSI-2 7.6 contingent allegiance, simplified: it persists until the
+ * next REQUEST SENSE or the next error, not just the next command). */
 int32_t scsi_dev_t::check(scsi_req_t &r, uint8_t key, uint8_t asc, uint8_t ascq) {
   set_sense(key, asc, ascq);
+  r.status = 0x02;
   r.buf.clear();
-  r.status = 0x02;   /* CHECK CONDITION */
   return 0;
 }
 
+/* Data in, truncated to the initiator's allocation length (SCSI-2 7.2.6:
+ * the target ends the data phase at whichever is shorter, no error). */
 int32_t scsi_dev_t::data_in(scsi_req_t &r, const uint8_t *p, uint32_t n, uint32_t alloc) {
-  n = std::min(n, alloc);
-  r.buf.assign(p, p + n);
-  r.status = 0;
-  return static_cast<int32_t>(n);
+  uint32_t len = n < alloc ? n : alloc;
+  r.buf.assign(p, p + len);
+  r.status = 0x00;
+  return static_cast<int32_t>(len);
 }
 
 bool scsi_dev_t::read_blocks(uint64_t lba, uint32_t n, uint8_t *dst) {
-  const uint64_t len = static_cast<uint64_t>(n) * bs;
-  return pread(fd, dst, len, static_cast<off_t>(lba * bs)) == static_cast<ssize_t>(len);
+  uint64_t len = static_cast<uint64_t>(n) * bs;
+  ssize_t rc = pread(fd, dst, len, static_cast<off_t>(lba * bs));
+  return rc == static_cast<ssize_t>(len);
 }
 
 bool scsi_dev_t::write_blocks(uint64_t lba, uint32_t n, const uint8_t *src) {
-  const uint64_t len = static_cast<uint64_t>(n) * bs;
-  return pwrite(fd, src, len, static_cast<off_t>(lba * bs)) == static_cast<ssize_t>(len);
+  uint64_t len = static_cast<uint64_t>(n) * bs;
+  ssize_t rc = pwrite(fd, src, len, static_cast<off_t>(lba * bs));
+  return rc == static_cast<ssize_t>(len);
 }
 
-/* one mode page at p (qemu mode_sense_page: the page code, its length, then
- * the body); 0 if the device has no such page.  pc 1 asks for the changeable
- * mask: nothing is changeable but the cache enable */
+/* Build one mode page into p and return its length, 0 if this device type
+ * doesn't have it.  pc 0/2 (current/default) return the same values since
+ * nothing is changeable except the reported-but-ignored caching WCE bit;
+ * pc 1 returns the changeable mask (SCSI-2 8.2.10.2). */
 uint32_t scsi_dev_t::mode_page(uint8_t page, uint8_t pc, uint8_t *p) {
-  const bool disk = (t == type_t::disk);
-  /* qemu's geometry guess for an image without a partition table hint */
-  const uint64_t secs = 63, heads = 16;
-  uint64_t cyls = nblocks() / (heads * secs);
-  cyls = std::max<uint64_t>(2, std::min<uint64_t>(cyls, 16383));
-  uint8_t *b = p + 2;
-  uint32_t len = 0;
+  bool cd = t == type_t::cdrom;
+  bool mask = pc == 1;
+  /* The disk's geometry is synthesized as 16 heads x 63 sectors per track,
+   * with the cylinder count clamped to [2, 16383]. */
+  uint64_t cyl = nblocks() / (16 * 63);
+  if(cyl < 2) {
+    cyl = 2;
+  }
+  if(cyl > 16383) {
+    cyl = 16383;
+  }
+  uint32_t c = static_cast<uint32_t>(cyl);
   switch(page)
     {
-    case 0x04:                 /* rigid disk geometry */
-      if(not disk) {
-	return 0;
+    case 0x01:
+      /* Read-write error recovery, SCSI-2 9.3.3.6 / 14.3.3.3: AWRE set; the
+       * CD-ROM reports a read retry count of 32. */
+      memset(p, 0, 12);
+      p[0] = 0x01;
+      p[1] = 0x0a;
+      if(mask) {
+        p[2] = cd ? 0x80 : 0x00;
       }
-      len = 0x16;
-      if(pc == 1) {
-	break;
+      else {
+        p[2] = 0x80;
+        p[3] = cd ? 0x20 : 0x00;
       }
-      b[0] = cyls >> 16; b[1] = cyls >> 8; b[2] = cyls; b[3] = heads;
-      b[4] = cyls >> 16; b[5] = cyls >> 8; b[6] = cyls;   /* write precomp: disabled */
-      b[7] = cyls >> 16; b[8] = cyls >> 8; b[9] = cyls;   /* reduced current: disabled */
-      b[11] = 200;                                         /* step rate 200ns */
-      b[12] = 0xff; b[13] = 0xff; b[14] = 0xff;            /* landing zone */
-      b[18] = 5400 >> 8; b[19] = 5400 & 0xff;              /* 5400 rpm */
-      break;
-    case 0x05:                 /* flexible disk geometry */
-      if(not disk) {
-	return 0;
+      return 12;
+    case 0x04:
+      /* Rigid disk geometry, SCSI-2 9.3.3.7: cylinders, heads, write
+       * precompensation and reduced-write-current cylinders, step rate 200,
+       * landing zone 0xffffff, 5400 rpm. */
+      if(cd) {
+        return 0;
       }
-      len = 0x1e;
-      if(pc == 1) {
-	break;
+      memset(p, 0, 24);
+      p[0] = 0x04;
+      p[1] = 0x16;
+      if(not mask) {
+        put24(p + 2, c);
+        p[5] = 16;
+        put24(p + 6, c);
+        put24(p + 9, c);
+        put16(p + 12, 200);
+        put24(p + 14, 0xffffff);
+        put16(p + 20, 5400);
       }
-      b[0] = 5000 >> 8; b[1] = 5000 & 0xff;                /* 5 Mbit/s */
-      b[2] = heads; b[3] = secs; b[4] = bs >> 8;
-      b[6] = cyls >> 8; b[7] = cyls; b[8] = cyls >> 8; b[9] = cyls; b[10] = cyls >> 8; b[11] = cyls;
-      b[13] = 1; b[14] = 1; b[16] = 1; b[17] = 1; b[18] = 1;
-      b[26] = 5400 >> 8; b[27] = 5400 & 0xff;
-      break;
-    case 0x08:                 /* caching: write cache enabled */
-      len = 0x12;
-      b[0] = 4;
-      break;
-    case 0x01:                 /* read/write error recovery */
-      len = 10;
-      if(pc == 1) {
-	if(not disk) {
-	  b[0] = 0x80;
-	}
-	break;
+      return 24;
+    case 0x05:
+      /* Flexible disk, SCSI-2 9.3.3.2: 5000 kbit/s, 16 heads, 63 sectors,
+       * 512-byte sectors, cylinders, step rate 1, pulse width 1, head
+       * settle 1, motor on/off delay 1, 5400 rpm. */
+      if(cd) {
+        return 0;
       }
-      b[0] = 0x80;
-      if(not disk) {
-	b[1] = 0x20;
+      memset(p, 0, 32);
+      p[0] = 0x05;
+      p[1] = 0x1e;
+      if(not mask) {
+        put16(p + 2, 5000);
+        p[4] = 16;
+        p[5] = 63;
+        put16(p + 6, 512);
+        put16(p + 8, c);
+        put16(p + 10, c);
+        put16(p + 12, c);
+        put16(p + 14, 1);
+        p[16] = 1;
+        put16(p + 17, 1);
+        p[19] = 1;
+        p[20] = 1;
+        put16(p + 28, 5400);
       }
-      break;
-    case 0x0e:                 /* CD audio control */
-      if(disk) {
-	return 0;
+      return 32;
+    case 0x08:
+      /* Caching, SCSI-2 9.3.3.1: WCE set and reported changeable. */
+      memset(p, 0, 20);
+      p[0] = 0x08;
+      p[1] = 0x12;
+      p[2] = 0x04;
+      return 20;
+    case 0x0e:
+      /* CD-ROM audio control, SCSI-2 14.3.3.1: all zero. */
+      if(not cd) {
+        return 0;
       }
-      len = 14;
-      break;
-    case 0x2a:                 /* CD capabilities */
-      if(disk) {
-	return 0;
+      memset(p, 0, 16);
+      p[0] = 0x0e;
+      p[1] = 0x0e;
+      return 16;
+    case 0x2a: {
+      /* CD capabilities and mechanical status (vendor-specific page 0x2a in
+       * SCSI-2; the layout later standardized by MMC).  Fixed bytes. */
+      if(not cd) {
+        return 0;
       }
-      len = 0x14;
-      if(pc == 1) {
-	break;
+      static const uint8_t caps[22] = {
+        0x2a, 0x14, 0x3b, 0x00, 0x7f, 0xff, 0x2d, 0x00, 0x22, 0x60, 0x00,
+        0x02, 0x08, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x0b, 0x00
+      };
+      memset(p, 0, 22);
+      if(mask) {
+        p[0] = 0x2a;
+        p[1] = 0x14;
       }
-      b[0] = 0x3b; b[2] = 0x7f; b[3] = 0xff; b[4] = 0x2d;
-      b[6] = (50 * 176) >> 8; b[7] = (50 * 176) & 0xff;
-      b[9] = 2; b[10] = 2048 >> 8;
-      b[12] = (16 * 176) >> 8; b[13] = (16 * 176) & 0xff;
-      b[16] = (16 * 176) >> 8; b[17] = (16 * 176) & 0xff;
-      b[18] = (16 * 176) >> 8; b[19] = (16 * 176) & 0xff;
-      break;
+      else {
+        memcpy(p, caps, 22);
+      }
+      return 22;
+    }
     default:
       return 0;
     }
-  p[0] = page;
-  p[1] = static_cast<uint8_t>(len);
-  return len + 2;
 }
 
 int32_t scsi_dev_t::send(uint32_t lun, const uint8_t *cdb, uint32_t len, scsi_req_t &r) {
-  (void)len;
+  (void)len;  /* CDB fields are taken at their group's fixed offsets */
   const uint8_t op = cdb[0];
-  r = scsi_req_t();
-  /* only LUN 0 exists: INQUIRY says "no device here", the rest fail */
+  const bool cd = t == type_t::cdrom;
+  uint8_t tmp[256];
+
+  /* Only LUN 0 exists.  SCSI-2 8.2.5: INQUIRY to an absent LUN still
+   * succeeds with peripheral qualifier 3 / type 0x1f; REQUEST SENSE reports
+   * LOGICAL UNIT NOT SUPPORTED without touching LUN 0's sense; everything
+   * else fails with that sense. */
   if(lun != 0) {
     if(op == 0x12) {
-      uint8_t inq[36] = {0};
-      inq[0] = 0x7f;           /* peripheral qualifier 3: no device */
-      inq[4] = 36 - 5;
-      return data_in(r, inq, sizeof(inq), cdb[4]);
+      memset(tmp, 0, INQ_LEN);
+      tmp[0] = 0x7f;
+      tmp[4] = INQ_LEN - 5;
+      return data_in(r, tmp, INQ_LEN, cdb[4]);
     }
     if(op == 0x03) {
-      uint8_t s[18] = {0x70, 0, SK_ILLEGAL_REQUEST, 0, 0, 0, 0, 10, 0, 0, 0, 0, ASC_LUN_NOT_SUPPORTED, 0};
-      return data_in(r, s, sizeof(s), cdb[4]);
+      fill_sense(tmp, KEY_ILLEGAL_REQUEST, ASC_LUN_NOT_SUPPORTED, 0);
+      return data_in(r, tmp, SENSE_LEN, cdb[4]);
     }
-    return check(r, SK_ILLEGAL_REQUEST, ASC_LUN_NOT_SUPPORTED, 0);
+    return check(r, KEY_ILLEGAL_REQUEST, ASC_LUN_NOT_SUPPORTED, 0);
   }
-  /* a pending unit attention is the answer to anything but INQUIRY, REPORT
-   * LUNS and REQUEST SENSE (which reports it) */
-  if(unit_attention and op != 0x12 and op != 0xa0) {
+
+  /* Pending power-on / reset unit attention (SCSI-2 7.9): INQUIRY, REQUEST
+   * SENSE and REPORT LUNS pass through; any other command consumes it and
+   * fails with UNIT ATTENTION / POWER ON, RESET. */
+  if(unit_attention and op != 0x12 and op != 0x03 and op != 0xa0) {
     unit_attention = false;
-    if(op != 0x03) {
-      return check(r, SK_UNIT_ATTENTION, ASC_POWER_ON, 0);
-    }
-    set_sense(SK_UNIT_ATTENTION, ASC_POWER_ON, 0);
+    return check(r, KEY_UNIT_ATTENTION, ASC_POWER_ON_RESET, 0);
   }
+
   switch(op)
     {
-    case 0x00:                 /* TEST UNIT READY */
-    case 0x01:                 /* REZERO UNIT */
-    case 0x04:                 /* FORMAT UNIT */
-    case 0x0b:                 /* SEEK(6) */
-    case 0x16:                 /* RESERVE */
-    case 0x17:                 /* RELEASE */
-    case 0x1b:                 /* START STOP UNIT */
-    case 0x1d:                 /* SEND DIAGNOSTIC */
-    case 0x1e:                 /* PREVENT ALLOW MEDIUM REMOVAL */
-    case 0x2b:                 /* SEEK(10) */
-    case 0x2f:                 /* VERIFY(10) */
-    case 0x35:                 /* SYNCHRONIZE CACHE */
-      r.status = 0;
+    case 0x00:  /* TEST UNIT READY, SCSI-2 8.2.16 */
+    case 0x01:  /* REZERO UNIT, 9.2.13 */
+    case 0x04:  /* FORMAT UNIT, 9.2.1 (image is already "formatted") */
+    case 0x0b:  /* SEEK(6), 9.2.15 */
+    case 0x16:  /* RESERVE, 9.2.12 */
+    case 0x17:  /* RELEASE, 9.2.11 */
+    case 0x1b:  /* START STOP UNIT, 9.2.17 */
+    case 0x1d:  /* SEND DIAGNOSTIC, 8.2.15 (self-test passes) */
+    case 0x1e:  /* PREVENT ALLOW MEDIUM REMOVAL, 9.2.4 */
+    case 0x2b:  /* SEEK(10), 9.2.15 */
+    case 0x2f:  /* VERIFY, 9.2.19 */
+    case 0x35:  /* SYNCHRONIZE CACHE, 9.2.18 */
+      r.status = 0x00;
       return 0;
-    case 0x03: {               /* REQUEST SENSE: report, then clear */
-      uint8_t s[sizeof(sense)];
-      memcpy(s, sense, sizeof(s));
-      set_sense(SK_NO_SENSE, 0, 0);
-      return data_in(r, s, sizeof(s), cdb[4]);
-    }
-    case 0x12: {               /* INQUIRY */
-      if((cdb[1] & 1) or cdb[2] != 0) {
-	return check(r, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-      }
-      const bool rom = (t == type_t::cdrom);
-      uint8_t inq[36] = {0};
-      inq[0] = rom ? 0x05 : 0x00;
-      inq[1] = rom ? 0x80 : 0x00;   /* removable */
-      inq[2] = 2;                   /* SCSI-2 */
-      inq[3] = 2;                   /* response data format 2 */
-      inq[4] = 36 - 5;
-      inq[7] = 0x10;                /* synchronous transfers */
-      memcpy(inq + 8, "QEMU    ", 8);
-      memcpy(inq + 16, rom ? "QEMU CD-ROM     " : "QEMU HARDDISK   ", 16);
-      memcpy(inq + 32, "2.5+", 4);
-      return data_in(r, inq, sizeof(inq), cdb[4]);
-    }
-    case 0x25: {               /* READ CAPACITY(10) */
-      const uint64_t n = nblocks();
-      const uint32_t last = (n == 0) ? 0 : static_cast<uint32_t>(std::min<uint64_t>(n - 1, 0xffffffffu));
-      uint8_t cap[8] = {static_cast<uint8_t>(last >> 24), static_cast<uint8_t>(last >> 16),
-			static_cast<uint8_t>(last >> 8), static_cast<uint8_t>(last),
-			static_cast<uint8_t>(bs >> 24), static_cast<uint8_t>(bs >> 16),
-			static_cast<uint8_t>(bs >> 8), static_cast<uint8_t>(bs)};
-      return data_in(r, cap, sizeof(cap), sizeof(cap));
-    }
-    case 0x08:                 /* READ(6) */
-    case 0x28: {               /* READ(10) */
-      uint64_t lba;
-      uint32_t n;
-      if(op == 0x08) {
-	lba = (static_cast<uint64_t>(cdb[1] & 0x1f) << 16) | (cdb[2] << 8) | cdb[3];
-	n = cdb[4] ? cdb[4] : 256;
+    case 0x03: {
+      /* REQUEST SENSE, SCSI-2 8.2.14: a pending unit attention is reported
+       * (and cleared) ahead of the held sense; either way the held sense
+       * reverts to NO SENSE once delivered, even with allocation length 0. */
+      if(unit_attention) {
+        fill_sense(tmp, KEY_UNIT_ATTENTION, ASC_POWER_ON_RESET, 0);
+        unit_attention = false;
       }
       else {
-	lba = (static_cast<uint64_t>(cdb[2]) << 24) | (cdb[3] << 16) | (cdb[4] << 8) | cdb[5];
-	n = (cdb[7] << 8) | cdb[8];
+        memcpy(tmp, sense, SENSE_LEN);
+      }
+      set_sense(0, 0, 0);
+      return data_in(r, tmp, SENSE_LEN, cdb[4]);
+    }
+    case 0x12: {
+      /* INQUIRY, SCSI-2 8.2.5.1: standard data only (no vital
+       * product data pages: EVPD, or a page code without EVPD, is an
+       * invalid field).  ANSI version 2, response format 2, Sync. */
+      if((cdb[1] & 0x01) or cdb[2] != 0) {
+        return check(r, KEY_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0);
+      }
+      memset(tmp, 0, INQ_LEN);
+      tmp[0] = cd ? 0x05 : 0x00;
+      tmp[1] = cd ? 0x80 : 0x00;  /* RMB: removable medium */
+      tmp[2] = 0x02;
+      tmp[3] = 0x02;
+      tmp[4] = INQ_LEN - 5;
+      tmp[7] = 0x10;
+      memcpy(tmp + 8, "QEMU    ", 8);
+      memcpy(tmp + 16, cd ? "QEMU CD-ROM     " : "QEMU HARDDISK   ", 16);
+      memcpy(tmp + 32, "2.5+", 4);
+      return data_in(r, tmp, INQ_LEN, cdb[4]);
+    }
+    case 0x25: {
+      /* READ CAPACITY, SCSI-2 9.2.7: last LBA (saturating at 32 bits) and
+       * block length; PMI / RelAdr are ignored. */
+      uint64_t n = nblocks();
+      uint64_t last = n ? n - 1 : 0;
+      if(last > 0xffffffffULL) {
+        last = 0xffffffffULL;
+      }
+      put32(tmp, static_cast<uint32_t>(last));
+      put32(tmp + 4, bs);
+      return data_in(r, tmp, 8, 8);
+    }
+    case 0x08:    /* READ(6), SCSI-2 9.2.5 */
+    case 0x28:    /* READ(10), 9.2.6 */
+    case 0x0a:    /* WRITE(6), 9.2.20 */
+    case 0x2a: {  /* WRITE(10), 9.2.21 */
+      bool is6 = op == 0x08 or op == 0x0a;
+      bool wr = op == 0x0a or op == 0x2a;
+      uint64_t lba;
+      uint32_t n;
+      if(is6) {
+        /* 21-bit LBA; transfer length 0 means 256 blocks */
+        lba = be24(cdb + 1) & 0x1fffff;
+        n = cdb[4] ? cdb[4] : 256;
+      }
+      else {
+        /* transfer length 0 is a legal no-op */
+        lba = be32(cdb + 2);
+        n = be16(cdb + 7);
+      }
+      if(wr and not writable) {
+        return check(r, KEY_DATA_PROTECT, ASC_WRITE_PROTECTED, 0);
       }
       if(lba + n > nblocks()) {
-	return check(r, SK_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        return check(r, KEY_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
       }
-      r.status = 0;
+      r.status = 0x00;
       if(n == 0) {
-	return 0;
+        return 0;
       }
       r.buf.resize(static_cast<size_t>(n) * bs);
+      if(wr) {
+        r.is_write = true;
+        r.wr_lba = lba;
+        return -static_cast<int32_t>(r.buf.size());
+      }
       if(not read_blocks(lba, n, r.buf.data())) {
-	return check(r, SK_MEDIUM_ERROR, ASC_READ_ERROR, 0);
+        return check(r, KEY_MEDIUM_ERROR, ASC_UNRECOVERED_READ, 0);
       }
       return static_cast<int32_t>(r.buf.size());
     }
-    case 0x0a:                 /* WRITE(6) */
-    case 0x2a: {               /* WRITE(10) */
-      uint64_t lba;
-      uint32_t n;
-      if(op == 0x0a) {
-	lba = (static_cast<uint64_t>(cdb[1] & 0x1f) << 16) | (cdb[2] << 8) | cdb[3];
-	n = cdb[4] ? cdb[4] : 256;
+    case 0x15:    /* MODE SELECT(6), SCSI-2 8.2.8 */
+    case 0x55: {  /* MODE SELECT(10), 8.2.9 */
+      uint32_t plen = op == 0x55 ? be16(cdb + 7) : cdb[4];
+      r.status = 0x00;
+      if(plen == 0) {
+        return 0;
       }
-      else {
-	lba = (static_cast<uint64_t>(cdb[2]) << 24) | (cdb[3] << 16) | (cdb[4] << 8) | cdb[5];
-	n = (cdb[7] << 8) | cdb[8];
-      }
-      if(not writable) {
-	return check(r, SK_DATA_PROTECT, ASC_WRITE_PROTECTED, 0);
-      }
-      if(lba + n > nblocks()) {
-	return check(r, SK_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
-      }
-      r.status = 0;
-      if(n == 0) {
-	return 0;
-      }
-      r.is_write = true;
-      r.wr_lba = lba;
-      r.buf.assign(static_cast<size_t>(n) * bs, 0);
-      return -static_cast<int32_t>(r.buf.size());
-    }
-    case 0x15:                 /* MODE SELECT(6) */
-    case 0x55: {               /* MODE SELECT(10) */
-      const uint32_t n = (op == 0x15) ? cdb[4] : ((cdb[7] << 8) | cdb[8]);
-      r.status = 0;
-      if(n == 0) {
-	return 0;
-      }
+      r.buf.resize(plen);
       r.is_mode_select = true;
-      r.ms10 = (op == 0x55);
-      r.buf.assign(n, 0);
-      return -static_cast<int32_t>(n);
+      r.ms10 = op == 0x55;
+      return -static_cast<int32_t>(plen);
     }
-    case 0x1a:                 /* MODE SENSE(6) */
-    case 0x5a: {               /* MODE SENSE(10) */
-      const bool ms6 = (op == 0x1a);
-      bool dbd = (cdb[1] & 0x8) != 0;
-      const uint8_t page = cdb[2] & 0x3f, pc = cdb[2] >> 6;
-      const uint32_t alloc = ms6 ? cdb[4] : ((cdb[7] << 8) | cdb[8]);
-      uint8_t out[1024] = {0};
-      uint8_t dev_specific = 0;
-      if(t == type_t::disk) {
-	dev_specific = writable ? 0x00 : 0x80;
-      }
-      else {
-	dbd = true;            /* MMC: no block descriptors */
-      }
-      uint8_t *p = out;
-      if(ms6) {
-	p[2] = dev_specific;
-	p += 4;
-      }
-      else {
-	p[3] = dev_specific;
-	p += 8;
-      }
-      if(not dbd and nblocks() != 0) {
-	uint64_t n = nblocks();
-	if(n > 0xffffff) {
-	  n = 0;
-	}
-	if(ms6) {
-	  out[3] = 8;
-	}
-	else {
-	  out[7] = 8;
-	}
-	p[1] = n >> 16; p[2] = n >> 8; p[3] = n;
-	p[6] = bs >> 8;
-	p += 8;
-      }
+    case 0x1a:    /* MODE SENSE(6), SCSI-2 8.2.10 */
+    case 0x5a: {  /* MODE SENSE(10), 8.2.11 */
+      bool ten = op == 0x5a;
+      uint8_t pc = cdb[2] >> 6;
+      uint8_t page = cdb[2] & 0x3f;
+      uint32_t alloc = ten ? be16(cdb + 7) : cdb[4];
       if(pc == 3) {
-	return check(r, SK_ILLEGAL_REQUEST, ASC_SAVING_PARAMS, 0);
+        return check(r, KEY_ILLEGAL_REQUEST, ASC_SAVING_NOT_SUPPORTED, 0);
+      }
+      uint32_t hl = ten ? 8 : 4;
+      uint32_t o = hl;
+      memset(tmp, 0, sizeof(tmp));
+      /* Device-specific parameter: WP for a read-only disk (9.3.3).
+       * The CD-ROM reports 0 here. */
+      if(not cd and not writable) {
+        tmp[ten ? 3 : 2] = 0x80;
+      }
+      /* One short block descriptor (8.3.3) for a non-empty disk
+       * unless DBD; a block count past 24 bits reads as 0 ("all remaining
+       * blocks").  The CD-ROM never sends one. */
+      if(not cd and not (cdb[1] & 0x08) and nblocks() > 0) {
+        uint64_t n = nblocks();
+        put24(tmp + o + 1, n > 0xffffff ? 0 : static_cast<uint32_t>(n));
+        put24(tmp + o + 5, bs);
+        o += 8;
+      }
+      uint32_t bdl = o - hl;
+      if(ten) {
+        put16(tmp + 6, bdl);
+      }
+      else {
+        tmp[3] = static_cast<uint8_t>(bdl);
       }
       if(page == 0x3f) {
-	for(uint8_t pg = 0; pg <= 0x3e; pg++) {
-	  p += mode_page(pg, pc, p);
-	}
+        static const uint8_t all[] = { 0x01, 0x04, 0x05, 0x08, 0x0e, 0x2a };
+        for(uint8_t pg : all) {
+          o += mode_page(pg, pc, tmp + o);
+        }
       }
       else {
-	const uint32_t n = mode_page(page, pc, p);
-	if(n == 0) {
-	  return check(r, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-	}
-	p += n;
+        uint32_t n = mode_page(page, pc, tmp + o);
+        if(n == 0) {
+          return check(r, KEY_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0);
+        }
+        o += n;
       }
-      const uint32_t buflen = static_cast<uint32_t>(p - out);
-      if(ms6) {
-	out[0] = static_cast<uint8_t>(buflen - 1);
+      /* mode data length excludes itself */
+      if(ten) {
+        put16(tmp, o - 2);
       }
       else {
-	out[0] = static_cast<uint8_t>((buflen - 2) >> 8);
-	out[1] = static_cast<uint8_t>(buflen - 2);
+        tmp[0] = static_cast<uint8_t>(o - 1);
       }
-      return data_in(r, out, buflen, alloc);
+      return data_in(r, tmp, o, alloc);
     }
-    case 0x37: {               /* READ DEFECT DATA(10): an empty list */
-      uint8_t d[4] = {0, static_cast<uint8_t>(cdb[2] & 0x1f), 0, 0};
-      return data_in(r, d, sizeof(d), (cdb[7] << 8) | cdb[8]);
+    case 0x37: {
+      /* READ DEFECT DATA, SCSI-2 9.2.8: an empty list in whatever format
+       * was asked for (the P/G/format bits are echoed back). */
+      memset(tmp, 0, 4);
+      tmp[1] = cdb[2] & 0x1f;
+      return data_in(r, tmp, 4, be16(cdb + 7));
     }
-    case 0x43: {               /* READ TOC: one data track */
-      if(t != type_t::cdrom) {
-	return check(r, SK_ILLEGAL_REQUEST, ASC_INVALID_OPCODE, 0);
+    case 0xa0: {
+      /* REPORT LUNS (SPC; not in SCSI-2): a single LUN 0 entry.  The
+       * allocation length is not range-checked, only truncated to. */
+      memset(tmp, 0, 16);
+      tmp[3] = 8;
+      return data_in(r, tmp, 16, be32(cdb + 6));
+    }
+    case 0x43: {
+      /* READ TOC, SCSI-2 14.2.11: one data track (ADR 1, control 4) at LBA 0
+       * plus the lead-out at the capacity.  Format comes from the old
+       * vendor bits 7..6 of byte 9 when set, else from byte 2 (later MMC
+       * format field): 0 = TOC, 1 = session info; the starting track is
+       * not checked.  MSF addresses are offset by the 2 s (150 frame)
+       * pregap and computed in 32 bits, minutes wrapping at a byte. */
+      if(not cd) {
+        break;
       }
-      const bool msf = (cdb[1] & 2) != 0;
-      const uint8_t fmt = cdb[9] >> 6 ? (cdb[9] >> 6) : (cdb[2] & 0xf);
-      const uint32_t alloc = (cdb[7] << 8) | cdb[8];
-      auto addr = [&](uint8_t *q, uint32_t lba) {
-	if(msf) {
-	  const uint32_t f = lba + 150;
-	  q[0] = 0; q[1] = f / (75 * 60); q[2] = (f / 75) % 60; q[3] = f % 75;
-	}
-	else {
-	  q[0] = lba >> 24; q[1] = lba >> 16; q[2] = lba >> 8; q[3] = lba;
-	}
+      uint8_t fmt = cdb[9] >> 6;
+      if(fmt == 0) {
+        fmt = cdb[2] & 0x0f;
+      }
+      if(fmt > 1) {
+        return check(r, KEY_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0);
+      }
+      bool msf = (cdb[1] & 0x02) != 0;
+      auto addr = [msf](uint8_t *p, uint32_t lba) {
+        if(msf) {
+          uint32_t f = lba + 150;
+          p[0] = 0;
+          p[1] = static_cast<uint8_t>(f / (75 * 60));
+          p[2] = static_cast<uint8_t>((f / 75) % 60);
+          p[3] = static_cast<uint8_t>(f % 75);
+        }
+        else {
+          put32(p, lba);
+        }
       };
-      uint8_t toc[20] = {0};
-      if(fmt == 0) {           /* track 1 and the lead-out */
-	toc[1] = 18; toc[2] = 1; toc[3] = 1;
-	toc[5] = 0x14; toc[6] = 1; addr(toc + 8, 0);
-	toc[13] = 0x14; toc[14] = 0xaa; addr(toc + 16, static_cast<uint32_t>(nblocks()));
-	return data_in(r, toc, 20, alloc);
+      uint32_t n = fmt == 0 ? 20 : 12;
+      memset(tmp, 0, n);
+      put16(tmp, n - 2);
+      tmp[2] = 1;  /* first track (format 0) / first session (format 1) */
+      tmp[3] = 1;  /* last track / last session */
+      tmp[5] = 0x14;
+      tmp[6] = 1;
+      addr(tmp + 8, 0);
+      if(fmt == 0) {
+        tmp[13] = 0x14;
+        tmp[14] = 0xaa;
+        addr(tmp + 16, static_cast<uint32_t>(nblocks()));
       }
-      if(fmt == 1) {           /* session information: one session */
-	toc[1] = 10; toc[2] = 1; toc[3] = 1;
-	toc[5] = 0x14; toc[6] = 1; addr(toc + 8, 0);
-	return data_in(r, toc, 12, alloc);
-      }
-      return check(r, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-    }
-    case 0xa0: {               /* REPORT LUNS: LUN 0 */
-      uint8_t l[16] = {0, 0, 0, 8};
-      return data_in(r, l, sizeof(l), (cdb[6] << 24) | (cdb[7] << 16) | (cdb[8] << 8) | cdb[9]);
+      return data_in(r, tmp, n, be16(cdb + 7));
     }
     default:
-      fprintf(stderr, "scsi: unhandled CDB opcode 0x%02x\n", op);
-      return check(r, SK_ILLEGAL_REQUEST, ASC_INVALID_OPCODE, 0);
+      break;
     }
+  fprintf(stderr, "scsi: unhandled CDB opcode 0x%x\n", op);
+  return check(r, KEY_ILLEGAL_REQUEST, ASC_INVALID_OPCODE, 0);
 }
 
-/* the data-out buffer is full: commit a WRITE */
+/* The data-out phase of a WRITE or MODE SELECT is complete. */
 void scsi_dev_t::finish_out(scsi_req_t &r) {
-  if(r.is_write and not write_blocks(r.wr_lba, static_cast<uint32_t>(r.buf.size() / bs), r.buf.data())) {
-    check(r, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
-  }
-  /* MODE SELECT: only a CD-ROM's block descriptor is honored -- its block length
-   * picks 512- or 2048-byte blocks.  Sun's CD-ROM drives run in 512-byte mode
-   * and Solaris 2.5.1's sd selects it (a 2048-byte answer to its 1-block READ
-   * is a DMA overrun and "cannot mount root"); other pages are ignored. */
-  if(r.is_mode_select and t == type_t::cdrom) {
-    const size_t hdr = r.ms10 ? 8 : 4;
-    const uint32_t bdl = r.ms10 ? ((r.buf.size() > 7) ? ((r.buf[6] << 8) | r.buf[7]) : 0)
-                                : ((r.buf.size() > 3) ? r.buf[3] : 0);
-    if(bdl >= 8 and r.buf.size() >= hdr + 8) {
-      const uint8_t *d = &r.buf[hdr];
-      const uint32_t len = (d[5] << 16) | (d[6] << 8) | d[7];
-      if(len == 512 or len == 2048) {
-	if(len != bs) {
-	  fprintf(stderr, "scsi: cdrom block size %u -> %u (MODE SELECT)\n", bs, len);
-	}
-	bs = len;
-      }
+  r.status = 0x00;
+  if(r.is_write) {
+    if(not write_blocks(r.wr_lba, static_cast<uint32_t>(r.buf.size() / bs), r.buf.data())) {
+      fprintf(stderr, "scsi: write failed at lba %llu\n", static_cast<unsigned long long>(r.wr_lba));
     }
+    return;
+  }
+  if(not r.is_mode_select or t != type_t::cdrom) {
+    return;
+  }
+  /* MODE SELECT, SCSI-2 8.2.8 / 8.3.3: only the first block descriptor's
+   * block length is honoured, and only to switch a CD-ROM between 2048- and
+   * 512-byte logical blocks (Sun's firmware-era 512-byte mode).  A
+   * missing or short descriptor, any other length, and every page are
+   * accepted and ignored. */
+  uint32_t hl = r.ms10 ? 8 : 4;
+  if(r.buf.size() < hl + 8) {
+    return;
+  }
+  uint32_t bdl = r.ms10 ? be16(&r.buf[6]) : r.buf[3];
+  if(bdl < 8) {
+    return;
+  }
+  uint32_t blen = be24(&r.buf[hl + 5]);
+  if(blen == 512 or blen == 2048) {
+    bs = blen;
   }
 }

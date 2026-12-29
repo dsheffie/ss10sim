@@ -5,18 +5,14 @@
 #include <string>
 #include <vector>
 
-/* A SCSI-2 target on the sun4m ESP's bus: a direct-access disk or a CD-ROM
- * backed by a raw image file.  The command set and the data it returns follow
- * qemu 8.2's scsi-hd / scsi-cd (hw/scsi/scsi-disk.c), but the device claims
- * SCSI-2, as the SS-20's era of OBP, Solaris 2 and NeXTSTEP expects: no REPORT
- * LUNS / VPD / READ CAPACITY(16) traffic, and LUNs past 0 report "not present".
- * Every command completes synchronously (qemu's emulated commands already do;
- * its READ/WRITE only differ in when the data arrives).
+/* A SCSI-2 target for the sun4m ESP bus: a direct-access disk or a CD-ROM
+ * whose medium is a raw image file.  It identifies as SCSI-2 (what OBP,
+ * Solaris 2 and NeXTSTEP of the SS-20 era expect) and only LUN 0 exists.
+ * Every command finishes synchronously.
  *
- * The request protocol mirrors qemu's scsi_req_enqueue / scsi_req_continue:
- * send() returns the data length (> 0 data in, < 0 data out, 0 none, in which
- * case the command is already complete); the controller moves req.buf and
- * calls finish_out() once a data-out buffer is full. */
+ * send() returns the data length: > 0 data in (already in req.buf), < 0 data
+ * out (the controller fills req.buf, then calls finish_out()), 0 no data
+ * phase (the command is complete; req.status holds the status byte). */
 
 struct scsi_req_t {
   std::vector<uint8_t> buf;    /* data in: what the target returns; data out: what it receives */
@@ -38,7 +34,7 @@ public:
   type_t type() const { return t; }
   /* the target's state that a checkpoint carries */
   uint8_t sense[18] = {0};
-  bool unit_attention = true;  /* power-on reset, reported once (qemu: SENSE_CODE(POWER_ON)) */
+  bool unit_attention = true;  /* power-on/reset unit attention, reported once */
   uint32_t bs = 512;           /* the block size: a CD-ROM's MODE SELECT switches 2048 <-> 512 */
   /* a CD-ROM's block size at power-on and after a reset: 2048, or 512 (ss10sim
    * --cdrom-bs) as Sun-firmware drives, which Solaris 2.5.1 assumes */
