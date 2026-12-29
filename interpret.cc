@@ -291,25 +291,58 @@ static void mmu_record_fault(state_t *s, uint32_t ft, uint32_t level, uint32_t a
   s->mmu_far = va;
 }
 
-/* access bus error (unassigned physical address), recorded as qemu's
- * sparc_raise_mmu_fault: it does not overwrite a pending translation fault,
- * sets bit 16 for an explicit-ASI access, and SuperSPARC never puts an
- * instruction fault address in the FAR.  Returns true if it traps (MMU on and
- * not no-fault). */
+/* mmu_bus_error: an access got an error reply from the bus (s->bus_error: an
+ * unassigned physical address).  Record it in the fault status/address
+ * registers as the Viking does; returns true if the access traps.
+ *  - FT 5 "access bus error" (V8 App. H.5: an error on an access that is not a
+ *    table walk), L 0 (L names a table level only for walk errors), AT from the
+ *    access (Viking 4.11.11.3 AT table, V8 H.5).  BE (bit 10): Viking 8.9.1
+ *    sets MFSR.BE for an MBus ERROR1 (bus error) reply.
+ *  - CS (bit 16) stays clear, explicit ASI or not: Viking 4.11.11.3 CS is not
+ *    set for a bus error on ASI 0x8-0xb or 0x20-0x2f (the memory ASIs).
+ *  - a data error writes the FAR and sets FAV (V8 H.5 FAV, H.6); an instruction
+ *    error does neither (Viking 4.11.11.4 note, 4.13.4.3).  The FAR should hold
+ *    the VA, but only the PA is passed: its low word is the VA with the MMU off
+ *    or a bypass ASI, not for a translated access.
+ *  - a fault not yet read (FSR nonzero) is overwritten per Viking Table 4-10:
+ *    a pending translation error (FT 4) is kept, an instruction error never
+ *    replaces a data fault, a same-class overwrite sets OW and a cross-class
+ *    one clears it.  This ISS gives only a fetch fault AT 2/3.
+ *  - the status is updated either way, but NF masks the trap for data accesses,
+ *    not for instruction fetches (Viking 4.11.11.1 NF, 4.11.10, 4.5.6).
+ *  - with the MMU off it is recorded but does not trap.  Neither manual says
+ *    so: it is this system's choice, as the RTL (l1d.sv w_buserr_trap).  sun4m.cc
+ *    bus-errors the empty memory space past RAM, which OBP POST sizes with the
+ *    MMU off and no handler (a trap here stops POST).
+ *  Not modeled: NF does not mask lda/sta to ASI 9 (the ASI is not passed). */
 static bool mmu_bus_error(state_t *s, uint64_t pa, bool is_write, bool is_exec, bool is_asi) {
-  uint32_t prev_ft = (s->mmu_fsr >> MFSR_FT_SHIFT) & 7;
+  (void)is_asi;
+  const uint32_t MFSR_BE = 1u << 10;
   s->bus_error = false;
-  if(prev_ft > 4 or prev_ft == 0) {
-    s->mmu_fsr = (is_asi ? (1u << 16) : 0) | (s->s ? (1u << 5) : 0) | (is_exec ? (1u << 6) : 0) |
-      (is_write ? (1u << 7) : 0) | (FT_BUS_ERROR << MFSR_FT_SHIFT) | MFSR_FAV;
+  /* fault classes: 0 none, 1 instruction, 2 data, 3 translation (Table 4-10) */
+  const uint32_t pend_ft = (s->mmu_fsr >> MFSR_FT_SHIFT) & 7;
+  const uint32_t pend_at = (s->mmu_fsr >> MFSR_AT_SHIFT) & 7;
+  uint32_t pend = 0;
+  if(pend_ft == 4) {
+    pend = 3;
+  }
+  else if(pend_ft != 0) {
+    pend = (pend_at == 2 or pend_at == 3) ? 1 : 2;
+  }
+  const uint32_t cls = is_exec ? 1 : 2;
+  const bool kept = (pend == 3) or (pend == 2 and cls == 1);
+  if(not kept) {
+    const uint32_t at = (is_write ? 4u : 0u) | (is_exec ? 2u : 0u) | (s->s ? 1u : 0u);
+    s->mmu_fsr = MFSR_BE | (at << MFSR_AT_SHIFT) | (5u << MFSR_FT_SHIFT) |
+      (is_exec ? 0u : MFSR_FAV) | ((pend == cls) ? MFSR_OW : 0u);
     if(not is_exec) {
       s->mmu_far = static_cast<uint32_t>(pa);
     }
   }
-  if(prev_ft == ((s->mmu_fsr >> MFSR_FT_SHIFT) & 7)) {
-    s->mmu_fsr |= MFSR_OW;
+  if(not (s->mmu_ctrl & MCR_E)) {
+    return false;
   }
-  return (s->mmu_ctrl & MCR_E) and not (s->mmu_ctrl & MCR_NF);
+  return is_exec or not (s->mmu_ctrl & MCR_NF);
 }
 
 /* Translate va for an access through a memory ASI.  Returns FT_NONE and *pa, or
@@ -2216,6 +2249,20 @@ static __attribute__((noinline)) dinst_t *fetch_refill(state_t *s, uint32_t pc, 
     return nullptr;
   }
   const uint32_t inst = ld_phys<uint32_t>(s, fetch_pa);
+  /* An instruction fetch from a physical address nothing answers.  No OS
+   * recovers from it (Linux: BAD_TRAP; NetBSD: signal or panic), and the RTL
+   * has no fetch bus-error path (it executes whatever the bus returned), so
+   * name it: in ooo_core co-sim this line explains the divergence that follows.
+   * Rate-limited so a loop cannot fill the disk. */
+  if(s->bus_error) {
+    static uint32_t n_ifetch_be = 0;
+    if(n_ifetch_be < 16) {
+      fprintf(stderr, "ISS: bad phys addr for ifetch: pa 0x%llx pc 0x%x icnt %llu (MMU %s)%s\n",
+	      static_cast<unsigned long long>(fetch_pa), pc, static_cast<unsigned long long>(s->icnt),
+	      (s->mmu_ctrl & MCR_E) ? "on" : "off", (n_ifetch_be == 15) ? " -- further reports suppressed" : "");
+    }
+    n_ifetch_be++;
+  }
   if(s->bus_error and mmu_bus_error(s, fetch_pa, false, true, false)) {
     take_trap(s, TT_IACCESS_ERROR);
     return nullptr;
