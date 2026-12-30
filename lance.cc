@@ -1,3 +1,11 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Derived from QEMU (https://www.qemu.org), MIT license:
+ *   hw/net/lance.c, hw/net/pcnet.c: Copyright (c) 2004 Antony T Curtis
+ * Changes for this repository: Copyright (c) 2026 David Sheffield.
+ * (This file shares behaviour with QEMU's Lance model, little or no code;
+ * the notice is kept to be safe.)
+ * The full MIT permission notice is in LICENSES/MIT-QEMU.txt. */
 /* Am7990 Lance Ethernet behind the sun4m ledma (qemu hw/net/lance.c +
  * pcnet.c in its 16-bit Lance mode).  Enough for a driver to initialize
  * and start the chip and to send: there is no network backend, so frames

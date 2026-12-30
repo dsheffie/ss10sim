@@ -1,3 +1,10 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Derived from QEMU (https://www.qemu.org), MIT license:
+ *   hw/scsi/esp.c: Copyright (c) 2005-2006 Fabrice Bellard,
+ *     (c) 2012 Herve Poussineau, (c) 2023 Mark Cave-Ayland
+ * Changes for this repository: Copyright (c) 2026 David Sheffield.
+ * The full MIT permission notice is in LICENSES/MIT-QEMU.txt. */
 /* The sun4m ESP: qemu 8.2 hw/scsi/esp.c, function for function, for the host it
  * has on sparc32 -- the espdma supplies dma_memory_read/dma_memory_write, so
  * every DMA path moves bytes through the espdma (and the IOMMU) and the PDMA

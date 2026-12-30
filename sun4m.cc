@@ -1,3 +1,16 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Derived from QEMU (https://www.qemu.org), MIT license:
+ *   hw/sparc/sun4m.c, sun4m_iommu.c, hw/dma/sparc32_dma.c, hw/char/escc.c,
+ *   hw/intc/slavio_intctl.c, hw/timer/slavio_timer.c, hw/misc/slavio_misc.c:
+ *     Copyright (c) 2003-2006 Fabrice Bellard
+ *   hw/misc/eccmemctl.c: Copyright (c) 2007 Robert Reif
+ *   hw/rtc/m48t59.c: Copyright (c) 2003-2005, 2007, 2017 Jocelyn Mayer,
+ *     (c) 2013 Herve Poussineau
+ *   hw/block/fdc.c: Copyright (c) 2003, 2007 Jocelyn Mayer,
+ *     (c) 2008 Herve Poussineau
+ * Changes for this repository: Copyright (c) 2026 David Sheffield.
+ * The full MIT permission notice is in LICENSES/MIT-QEMU.txt. */
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

@@ -1,3 +1,9 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Derived from QEMU (https://www.qemu.org), MIT license:
+ *   hw/display/tcx.c: Copyright (c) 2003-2005 Fabrice Bellard
+ * Changes for this repository: Copyright (c) 2026 David Sheffield.
+ * The full MIT permission notice is in LICENSES/MIT-QEMU.txt. */
 /* Sun TCX, 8-bit mode (qemu hw/display/tcx.c); see tcx.hh for the map. */
 #include <cstdio>
 #include <cstring>

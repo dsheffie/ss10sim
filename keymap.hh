@@ -1,3 +1,10 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ *
+ * The key table below is taken from keycodemapdb's data/keymaps.csv
+ * (https://gitlab.com/keycodemap/keycodemapdb, shipped with QEMU), which is
+ * dual licensed GPL-2.0-or-later / BSD-3-Clause; it is used here under the
+ * BSD-3-Clause terms.  Copyright (c) keycodemapdb's individual contributors;
+ * the license text is in LICENSES/BSD-3-Clause-keycodemapdb.txt. */
 #ifndef __KEYMAP_HH__
 #define __KEYMAP_HH__
 
